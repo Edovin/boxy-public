@@ -1,0 +1,97 @@
+// Boxy's clock: the one rule that the widget, the morning brief and the nightly job all follow.
+//
+// - Cleared to zero: proud for 20 h, calm for 4 h. After 24 h he is overdue.
+// - Overdue time counts only while Edvin is awake (08:00 to 23:00 on his own clock):
+//   suspicious, bored after 2 h, annoyed 4, begging 6, bloodthirsty 8, demonic 10, dead at 12.
+// - A cigar (earned now and then from the morning surprises) saves him: when he would die,
+//   he lights one, chills, and his 24 h start again from that moment. One cigar each time.
+// - Dead: one of the dead pictures, changing each day he stays dead.
+// - Vacation: from a trip in the calendar. Between its start and end nothing counts;
+//   his 24 h start again when it ends.
+//
+// Command line (the nightly job and inbox chats):
+//   node boxy.js log.json [zone] [nowISO]
+// log.json is the Log sheet's values (rows of Date, Type, Items, Notes, Time (UTC)).
+// It prints the inbox object for the widget's data.json, and the cigars burned so far.
+
+const BOXY = (() => {
+  const H = 3600000, STEP = H / 2, DAY = 24 * H;
+  const fmt = new Map();
+  const hourIn = (ms, zone) => {
+    if (!fmt.has(zone)) fmt.set(zone, new Intl.DateTimeFormat("en-US", { hour: "numeric", hourCycle: "h23", timeZone: zone }));
+    return +fmt.get(zone).format(new Date(ms)) % 24;
+  };
+  const awake = (ms, zone) => { const h = hourIn(ms, zone); return h >= 8 && h < 23; };
+  const deathAt = (due, zone) => { let t = due, woke = 0; while (woke < 12 * H) { if (awake(t, zone)) woke += STEP; t += STEP; } return t; };
+  const overdue = (due, now, zone) => { let woke = 0; for (let t = due; t < now && woke < 12 * H; t += STEP) if (awake(t, zone)) woke += Math.min(STEP, now - t); return woke / H; };
+  const LADDER = [[2, "suspicious"], [4, "bored"], [6, "annoyed"], [8, "begging"], [10, "bloodthirsty"], [12, "demonic"]];
+  const DEAD = ["dead", "eerie"];
+
+  // st: { at: ms of the last clear or null, lit: ms of the last cigar or null, cigars: count left, away: [start, end] or null }
+  function mood(now, st, zone) {
+    const away = st.away, burns = [];
+    let n = st.cigars || 0, c = st.at == null ? null : st.at, chill = false;
+    if (away && now >= away[0] && now < away[1]) return { mood: "vacation", n, burns, c };
+    if (st.lit != null && (c == null || st.lit > c)) { c = st.lit; chill = true; }
+    if (away && now >= away[1] && (c == null || away[1] > c)) { c = away[1]; chill = false; }
+    if (c == null) return { mood: "calm", n, burns, c };
+    for (let k = 0; k < 400; k++) {
+      const due = c + DAY;
+      if (now < due) return { mood: chill ? "chillin" : now < due - 4 * H ? "proud" : "calm", n, burns, c, chill };
+      const d = deathAt(due, zone);
+      if (now < d) { const x = overdue(due, now, zone); return { mood: LADDER.find(([h]) => x < h)[1], n, burns, c, late: true }; }
+      if (n > 0) { n--; burns.push(d); c = d; chill = true; continue; }
+      return { mood: DEAD[Math.floor((now - d) / DAY) % DEAD.length], n, burns, c, late: true, dead: true };
+    }
+    return { mood: "dead", n, burns, c, late: true, dead: true };
+  }
+
+  // the whole Log, replayed in order, so cigars are spent exactly when he would have died
+  function fromLog(rows, now, zone) {
+    const type = r => String(r[1] || "").trim().toLowerCase();
+    const when = r => { const t = Date.parse(String(r[4] || "")); return isNaN(t) ? Date.parse(String(r[0] || "").slice(0, 10) + "T21:00:00Z") : t; };
+    const ev = [];
+    let away = null;
+    for (const r of rows || []) {
+      const k = type(r);
+      if (k === "process") ev.push([when(r), "clear"]);
+      else if (k === "cigar") ev.push([when(r), "cigar"]);
+      else if (k === "away") {
+        const p = String(r[4] || "").split("/").map(Date.parse);
+        if (p.length === 2 && !isNaN(p[0]) && !isNaN(p[1]) && p[1] > p[0]) away = p;
+      }
+    }
+    ev.sort((a, b) => a[0] - b[0]);
+    const st = { at: null, lit: null, cigars: 0, away: null };
+    const burned = [];
+    for (const [t, k] of ev) {
+      if (t > now) break;
+      const r = mood(t, st, zone);
+      st.cigars = r.n; if (r.burns.length) { st.lit = r.burns[r.burns.length - 1]; burned.push(...r.burns); }
+      if (k === "clear") { st.at = t; st.lit = null; }
+      else st.cigars++;
+    }
+    st.away = away;
+    const r = mood(now, st, zone);
+    st.cigars = r.n; if (r.burns.length) { st.lit = r.burns[r.burns.length - 1]; burned.push(...r.burns); }
+    return { st, mood: r, burned };
+  }
+
+  return { mood, fromLog };
+})();
+
+if (typeof module !== "undefined" && require.main === module) {
+  const fs = require("fs");
+  const [file, zone = "Europe/Zurich", nowArg] = process.argv.slice(2);
+  const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  const rows = (Array.isArray(raw) ? raw : raw.values || []).slice(1);
+  const now = nowArg ? Date.parse(nowArg) : Date.now();
+  const { st, mood, burned } = BOXY.fromLog(rows, now, zone);
+  const iso = t => (t == null ? "" : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z"));
+  const days = [...new Set(rows.filter(r => String(r[1] || "").trim().toLowerCase() === "process").map(r => String(r[0]).slice(0, 10)))].sort();
+  const done = days[days.length - 1] || "2000-01-01";
+  console.log(JSON.stringify({
+    inbox: { done, at: iso(st.at) || "2000-01-01T00:00:00Z", away: st.away && st.away[1] > now ? iso(st.away[0]) + "/" + iso(st.away[1]) : "", lit: iso(st.lit), cigars: st.cigars },
+    mood: mood.mood, burned: burned.map(iso),
+  }, null, 1));
+} else if (typeof module !== "undefined") module.exports = BOXY;
