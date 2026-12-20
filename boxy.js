@@ -2,10 +2,10 @@
 //
 // - Cleared to zero: proud for 20 h, calm for 4 h. After 24 h he is overdue.
 // - Overdue time counts only while Edvin is awake (08:00 to 23:00 on his own clock):
-//   suspicious, bored after 2 h, annoyed 4, begging 6, bloodthirsty 8, demonic 10, dead at 12.
+//   suspicious, bored after 3 h, annoyed 6, bloodthirsty 8, demonic 10, dead at 12.
 // - A cigar (earned now and then from the morning surprises) saves him: when he would die,
 //   he lights one, chills, and his 24 h start again from that moment. One cigar each time.
-// - Dead: one of the dead pictures, changing each day he stays dead.
+// - Dead: halo on the first day, then begging (the hobo box), then eerie (the ghost), and round again.
 // - Vacation: from a trip in the calendar. Between its start and end nothing counts;
 //   his 24 h start again when it ends.
 //
@@ -24,8 +24,8 @@ const BOXY = (() => {
   const awake = (ms, zone) => { const h = hourIn(ms, zone); return h >= 8 && h < 23; };
   const deathAt = (due, zone) => { let t = due, woke = 0; while (woke < 12 * H) { if (awake(t, zone)) woke += STEP; t += STEP; } return t; };
   const overdue = (due, now, zone) => { let woke = 0; for (let t = due; t < now && woke < 12 * H; t += STEP) if (awake(t, zone)) woke += Math.min(STEP, now - t); return woke / H; };
-  const LADDER = [[2, "suspicious"], [4, "bored"], [6, "annoyed"], [8, "begging"], [10, "bloodthirsty"], [12, "demonic"]];
-  const DEAD = ["dead", "eerie"];
+  const LADDER = [[3, "suspicious"], [6, "bored"], [8, "annoyed"], [10, "bloodthirsty"], [12, "demonic"]];
+  const DEAD = ["dead", "begging", "eerie"];
 
   // st: { at: ms of the last clear or null, lit: ms of the last cigar or null, cigars: count left, away: [start, end] or null }
   function mood(now, st, zone) {
