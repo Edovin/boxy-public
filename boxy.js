@@ -12,7 +12,8 @@
 // Command line (the nightly job and inbox chats):
 //   node boxy.js log.json [zone] [nowISO]
 // log.json is the Log sheet's values (rows of Date, Type, Items, Notes, Time (UTC)).
-// It prints the inbox object for the widget's data.json, and the cigars burned so far.
+// It prints the inbox object for the widget's data.json, the cigars burned so far, and "next":
+// when Boxy dies next if nothing is cleared (dies), 2 hours before (warn), and whether a cigar saves him.
 
 const BOXY = (() => {
   const H = 3600000, STEP = H / 2, DAY = 24 * H;
@@ -39,7 +40,7 @@ const BOXY = (() => {
       const due = c + DAY;
       if (now < due) return { mood: chill ? "chillin" : now < due - 4 * H ? "proud" : "calm", n, burns, c, chill };
       const d = deathAt(due, zone);
-      if (now < d) { const x = overdue(due, now, zone); return { mood: LADDER.find(([h]) => x < h)[1], n, burns, c, late: true }; }
+      if (now < d) { const x = overdue(due, now, zone); return { mood: LADDER.find(([h]) => x < h)[1], n, burns, c, late: true, d, saves: n > 0 }; }
       if (n > 0) { n--; burns.push(d); c = d; chill = true; continue; }
       return { mood: DEAD[Math.floor((now - d) / DAY) % DEAD.length], n, burns, c, late: true, dead: true };
     }
@@ -77,7 +78,14 @@ const BOXY = (() => {
     return { st, mood: r, burned };
   }
 
-  return { mood, fromLog };
+  // when he dies next (or lights a cigar), if nothing is cleared before: d, and saves = a cigar will save him
+  function next(now, st, zone) {
+    const r = mood(now, st, zone);
+    if (r.dead || r.mood === "vacation" || r.c == null) return null;
+    return { d: r.late ? r.d : deathAt(r.c + DAY, zone), saves: r.n > 0 };
+  }
+
+  return { mood, fromLog, next };
 })();
 
 if (typeof module !== "undefined" && require.main === module) {
@@ -93,5 +101,7 @@ if (typeof module !== "undefined" && require.main === module) {
   console.log(JSON.stringify({
     inbox: { done, at: iso(st.at) || "2000-01-01T00:00:00Z", away: st.away && st.away[1] > now ? iso(st.away[0]) + "/" + iso(st.away[1]) : "", lit: iso(st.lit), cigars: st.cigars },
     mood: mood.mood, burned: burned.map(iso),
+    // for the phone reminder: when Boxy dies next if nothing is cleared, 2 hours before that, and whether a cigar saves him
+    next: (n => n ? { dies: iso(n.d), warn: iso(n.d - 2 * 3600000), cigar: n.saves } : null)(BOXY.next(now, st, zone)),
   }, null, 1));
 } else if (typeof module !== "undefined") module.exports = BOXY;
