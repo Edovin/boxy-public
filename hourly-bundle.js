@@ -1,0 +1,278 @@
+"use strict";
+const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
+const BOXY = (() => { let BOXY_EXPORTS = {};
+const BOXY = (() => {
+const H = 3600000, STEP = H / 2, DAY = 24 * H;
+const fmt = new Map();
+const hourIn = (ms, zone) => {
+if (!fmt.has(zone)) fmt.set(zone, new Intl.DateTimeFormat("en-US", { hour: "numeric", hourCycle: "h23", timeZone: zone }));
+return +fmt.get(zone).format(new Date(ms)) % 24;
+};
+const awake = (ms, zone) => { const h = hourIn(ms, zone); return h >= 8 && h < 23; };
+const deathAt = (due, zone) => { let t = due, woke = 0; while (woke < 12 * H) { if (awake(t, zone)) woke += STEP; t += STEP; } return t; };
+const overdue = (due, now, zone) => { let woke = 0; for (let t = due; t < now && woke < 12 * H; t += STEP) if (awake(t, zone)) woke += Math.min(STEP, now - t); return woke / H; };
+const LADDER = [[3, "suspicious"], [6, "bored"], [8, "annoyed"], [10, "bloodthirsty"], [12, "demonic"]];
+const DEAD = ["dead", "begging", "eerie"];
+function mood(now, st, zone) {
+const away = st.away, burns = [];
+let n = st.cigars || 0, c = st.at == null ? null : st.at, chill = false;
+if (away && now >= away[0] && now < away[1]) return { mood: "vacation", n, burns, c };
+if (st.lit != null && (c == null || st.lit > c)) { c = st.lit; chill = true; }
+if (away && now >= away[1] && (c == null || away[1] > c)) { c = away[1]; chill = false; }
+if (c == null) return { mood: "calm", n, burns, c };
+for (let k = 0; k < 400; k++) {
+const due = c + DAY;
+if (now < due) return { mood: chill ? "chillin" : now < due - 4 * H ? "proud" : "calm", n, burns, c, chill };
+const d = deathAt(due, zone);
+if (now < d) { const x = overdue(due, now, zone); return { mood: LADDER.find(([h]) => x < h)[1], n, burns, c, late: true, d, saves: n > 0 }; }
+if (n > 0) { n--; burns.push(d); c = d; chill = true; continue; }
+return { mood: DEAD[Math.floor((now - d) / DAY) % DEAD.length], n, burns, c, late: true, dead: true };
+}
+return { mood: "dead", n, burns, c, late: true, dead: true };
+}
+function fromLog(rows, now, zone) {
+const type = r => String(r[1] || "").trim().toLowerCase();
+const when = r => { const t = Date.parse(String(r[4] || "")); return isNaN(t) ? Date.parse(String(r[0] || "").slice(0, 10) + "T21:00:00Z") : t; };
+const ev = [];
+let away = null;
+for (const r of rows || []) {
+const k = type(r);
+if (k === "process") ev.push([when(r), "clear"]);
+else if (k === "cigar") ev.push([when(r), "cigar"]);
+else if (k === "away") {
+const p = String(r[4] || "").split("/").map(Date.parse);
+if (p.length === 2 && !isNaN(p[0]) && !isNaN(p[1]) && p[1] > p[0]) away = p;
+}
+}
+ev.sort((a, b) => a[0] - b[0]);
+const st = { at: null, lit: null, cigars: 0, away: null, revived: false };
+const burned = [];
+for (const [t, k] of ev) {
+if (t > now) break;
+const r = mood(t, st, zone);
+st.cigars = r.n; if (r.burns.length) { st.lit = r.burns[r.burns.length - 1]; burned.push(...r.burns); }
+if (k === "clear") { st.revived = !!r.dead; st.at = t; st.lit = null; }
+else st.cigars++;
+}
+st.away = away;
+const r = mood(now, st, zone);
+st.cigars = r.n; if (r.burns.length) { st.lit = r.burns[r.burns.length - 1]; burned.push(...r.burns); }
+return { st, mood: r, burned };
+}
+return { mood, fromLog };
+})();
+BOXY_EXPORTS = BOXY;
+return BOXY_EXPORTS; })();
+const args = {}; for (let i = 2; i < process.argv.length; i++) { const k = process.argv[i]; if (k.startsWith("--")) { const v = process.argv[i + 1]; if (v == null || v.startsWith("--")) args[k.slice(2)] = true; else { args[k.slice(2)] = v; i++; } } }
+const zone = args.zone || "Europe/Zurich", now = args.now ? Date.parse(args.now) : Date.now();
+function parse(file) {
+if (!file || file === true || !fs.existsSync(file)) return null;
+let t = fs.readFileSync(file, "utf8").trim();
+const first = t.search(/[\[{]/); if (first > 0) t = t.slice(first);
+let j; try { j = JSON.parse(t); } catch (e) { return null; }
+return unwrap(j);
+}
+function unwrap(j, depth = 0) {
+if (depth > 6 || j == null) return j;
+if (typeof j === "string") { const s = j.trim(); if (/^[\[{]/.test(s)) { try { return unwrap(JSON.parse(s), depth + 1); } catch (e) {} } return j; }
+if (Array.isArray(j)) {
+if (j.length && j.every(x => x && x.type === "text" && typeof x.text === "string")) return unwrap(j.map(x => x.text).join(""), depth + 1);
+return j;
+}
+if (j.values || j.events || j.items || j.at || j.inbox) return j;
+for (const k of ["payload", "content", "result", "structuredContent", "text", "data"]) if (j[k] != null) { const u = unwrap(j[k], depth + 1); if (u && typeof u === "object") return u; }
+return j;
+}
+const rowsOf = j => (j && Array.isArray(j.values) ? j.values : Array.isArray(j) ? j : []);
+const eventsOf = j => (j && (j.events || j.items)) || (Array.isArray(j) ? j : []);
+const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const local = ms => { const p = {}; for (const { type, value } of fmt.formatToParts(new Date(ms))) p[type] = value; return { date: `${p.year}-${p.month}-${p.day}`, min: +p.hour * 60 + +p.minute }; };
+const today = local(now).date, nowMin = local(now).min;
+const pad = n => String(n).padStart(2, "0"), hm = m => pad(Math.floor(m / 60)) + ":" + pad(m % 60);
+const toMin = s => { const m = /^(\d{1,2}):(\d{2})/.exec(String(s || "").trim()); return m ? +m[1] * 60 + +m[2] : null; };
+function epoch(date, min) {
+const [y, mo, d] = date.split("-").map(Number);
+let t = Date.UTC(y, mo - 1, d, Math.floor(min / 60), min % 60);
+for (let i = 0; i < 3; i++) { const l = local(t); const diff = (Date.UTC(...l.date.split("-").map((v, k) => k === 1 ? v - 1 : +v), Math.floor(l.min / 60), l.min % 60) - Date.UTC(y, mo - 1, d, Math.floor(min / 60), min % 60)); if (!diff) break; t -= diff; }
+return Math.floor(t / 1000);
+}
+const rule = (r, k) => ((String(r[12] || "").match(new RegExp("(?:^|;)" + k + ":([^;]*)")) || [])[1] || "").trim();
+const hasRule = (r, k) => new RegExp("(?:^|;)" + k + "(?:;|:|$)").test(String(r[12] || ""));
+const data = parse(args.data) || {};
+const logRows = rowsOf(parse(args.log));
+const plan = rowsOf(parse(args.plan)).slice(1);
+const settings = rowsOf(parse(args.settings));
+const cal = eventsOf(parse(args.cal)), work = eventsOf(parse(args.work));
+const setting = k => { const r = settings.find(r => String(r[0] || "").trim() === k); return r ? String(r[1] || "").trim() : ""; };
+const iso = t => (t == null ? "" : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z"));
+let boxSt = null, burnedOut = [];
+if (logRows.length > 1) {
+const rows = logRows.slice(1);
+const { st, burned } = BOXY.fromLog(rows, now, zone);
+boxSt = st; burnedOut = burned;
+const iso2 = t => (t == null ? "" : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z"));
+const days = [...new Set(rows.filter(r => String(r[1] || "").trim().toLowerCase() === "process").map(r => String(r[0]).slice(0, 10)))].sort();
+const done = days[days.length - 1] || "2000-01-01";
+const saved = new Set(burned.map(t => local(t).date)), set = new Set(days);
+const away = st.away ? [local(st.away[0]).date, local(st.away[1]).date] : null;
+let streak = 0;
+if (days.length) for (let d = done, guard = 0; guard < 400; guard++) {
+if (set.has(d)) streak++; else if (!(saved.has(d) || (away && d >= away[0] && d <= away[1]))) break;
+const [y, m, dd] = d.split("-").map(Number); d = new Date(Date.UTC(y, m - 1, dd - 1)).toISOString().slice(0, 10);
+}
+data.inbox = { done, at: iso(st.at) || "2000-01-01T00:00:00Z", away: st.away && st.away[1] > now ? iso(st.away[0]) + "/" + iso(st.away[1]) : "", lit: iso(st.lit), cigars: st.cigars, revived: !!st.revived, streak };
+}
+const SYNCED = new Set(["action", "errand", "routine", "home"]);
+const evTime = ev => { const a = ev && ev.start && ev.start.dateTime && local(Date.parse(ev.start.dateTime)), z = ev && ev.end && ev.end.dateTime && local(Date.parse(ev.end.dateTime)); return a && a.date === today ? { s: a.min, e: z && z.date === today ? z.min : Math.min(a.min + 60, 24 * 60) } : null; };
+const calById = new Map(cal.filter(e => e && e.id).map(e => [e.id, e]));
+const blocks = [], seenEv = new Set(), moved = [];
+for (const r of plan) {
+const date = String(r[0] || "").slice(0, 10), kind = String(r[3] || "").trim().toLowerCase(), title = String(r[4] || "").trim();
+if (date !== today || !title || kind === "wx" || kind === "bench") continue;
+let s = toMin(r[1]), e = toMin(r[2]); if (s == null) continue; if (e == null || e <= s) e = s + (+r[7] || 30);
+const ev = String(r[14] || "").trim();
+if (ev) { seenEv.add(ev); const c = calById.get(ev); if (c && c.status !== "cancelled") { const t = evTime(c); if (t && (t.s !== s || t.e !== e) && SYNCED.has(kind)) { moved.push({ ev, title, s: t.s, kind }); s = t.s; e = t.e; } } else if (cal.length && SYNCED.has(kind) && !c) continue; }
+blocks.push({ s, e, t: title, n: rule(r, "nick"), k: kind, b: rule(r, "box") ? rule(r, "boxname") || "Box" : "", bx: rule(r, "box"), ev, row: r, rowNo: plan.indexOf(r) + 2 });
+}
+const add = (ev, workCal) => {
+if (!ev || ev.status === "cancelled" || seenEv.has(ev.id) || /boxy:/.test(ev.description || "")) return;
+const t = evTime(ev); if (!t) return;
+if (workCal && ev.transparency === "transparent") return;
+const tent = /tentative/i.test(ev.summary || ""); if (workCal && tent && t.e - t.s >= 240) return;
+const title = workCal && /^(busy|tentative|free)?$/i.test((ev.summary || "").trim()) ? (tent ? "Maybe a meeting" : "Work meeting") : (ev.summary || "Busy");
+if (blocks.some(b => b.k === "event" && b.t === title && b.s === t.s)) return;
+blocks.push({ s: t.s, e: t.e, t: title, k: "event", b: "", bx: "", ev: ev.id });
+};
+cal.forEach(e => add(e, false)); work.forEach(e => add(e, true));
+for (let i = blocks.length - 1; i >= 0; i--) {
+const b = blocks[i], twin = blocks.findIndex((x, j) => j !== i && x.s === b.s && (x.t === b.t || (/^inbox$/i.test(x.t) && /^inbox$/i.test(b.t))));
+if (twin >= 0 && (b.k !== "routine" || blocks[twin].k === "routine") && twin < i + 1e9) { if (blocks[twin].k === "routine" && b.k !== "routine" || twin < i) blocks.splice(i, 1); }
+}
+blocks.sort((a, b) => a.s - b.s || b.e - a.e);
+const todayChecks = logRows.filter(r => String(r[1]) === "checkin" && String(r[0]).slice(0, 10) === today).map(r => String(r[3] || ""));
+const doneToday = new Set(todayChecks.filter(c => /^done: /.test(c)).map(c => c.slice(6)));
+const saidAny = new Set(todayChecks.map(c => c.replace(/^\w+: /, "")));
+const saidMissed = new Set(todayChecks.filter(c => /^missed: /.test(c)).map(c => c.slice(8)));
+const MOVE_GRACE = 90, moves = [];
+if (!args["no-moves"]) {
+const unitsAll = [], seenU = new Set();
+for (const b of blocks) {
+if (!b.row || !SYNCED.has(b.k)) continue;
+const key = b.bx || "r" + b.rowNo; if (seenU.has(key)) continue; seenU.add(key);
+const mem = b.bx ? blocks.filter(x => x.bx === b.bx) : [b];
+unitsAll.push({ mem, s: Math.min(...mem.map(x => x.s)), e: Math.max(...mem.map(x => x.e)), at: rule(b.row, "at"), routine: b.k === "routine" });
+}
+const missed = unitsAll.filter(u => u.mem.some(x => !doneToday.has(x.t)) && u.e <= nowMin && (u.mem.some(x => saidMissed.has(x.t)) || (u.e + MOVE_GRACE <= nowMin && u.mem.every(x => !saidAny.has(x.t)))))
+.filter(u => !u.mem.some(x => /(^|;)routine:inbox(;|$)/i.test(x.row[12] || ""))).slice(0, 3);
+const placed = new Set();
+const taken = () => blocks.filter(b => (placed.has(b) || !missed.some(u => u.mem.includes(b))) && b.e > nowMin && b.k !== "bench");
+const free = (s0, e0, phoneOk) => taken().every(b => {
+if (b.k === "wake" || (b.k === "work" && phoneOk)) return true;
+return b.e <= s0 || e0 <= b.s;
+});
+for (const u of missed) {
+const dur = u.e - u.s, phoneOk = /^(phone|anywhere)$/.test(u.at);
+let slotAt = null;
+for (let t = Math.ceil((nowMin + 15) / 5) * 5; t + dur <= 22 * 60; t += 5) if (free(t, t + dur, phoneOk)) { slotAt = t; break; }
+if (slotAt == null && u.routine) continue;
+u.mem.forEach(x => placed.add(x));
+const shift = slotAt == null ? null : slotAt - u.s;
+for (const x of u.mem) {
+const c = x.ev ? calById.get(x.ev) : null, boxyEv = !!(c && /boxy:/.test(c.description || ""));
+if (shift == null) {
+const rules = String(x.row[12] || ""), withKind = /(^|;)kind:/.test(rules) ? rules : (rules ? rules + ";" : "") + "kind:" + x.k;
+moves.push({ row: x.rowNo, title: x.t, to: "bench", ev: boxyEv ? x.ev : "", rules: withKind });
+x.k = "bench";
+} else {
+x.s += shift; x.e += shift;
+moves.push({ row: x.rowNo, title: x.t, to: "slot", s: hm(x.s), e: hm(x.e), ev: boxyEv ? x.ev : "" });
+if (x.ev) moved.push({ ev: x.ev, title: x.t, s: x.s, kind: x.k });
+}
+}
+}
+for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].k === "bench") blocks.splice(i, 1);
+blocks.sort((a, b) => a.s - b.s || b.e - a.e);
+}
+const writes = moves.map(m => m.to === "bench"
+? { range: `Untitled!B${m.row}:D${m.row}`, values: [["", "", "bench"]], note: { range: `Untitled!I${m.row}`, values: [["Missed today, Boxy benched it at " + hm(nowMin)]] }, rules: { range: `Untitled!M${m.row}`, values: [[m.rules]] }, cal: m.ev ? { op: "delete", eventId: m.ev } : null, clearEvent: m.ev ? `Untitled!O${m.row}` : null }
+: { range: `Untitled!B${m.row}:C${m.row}`, values: [[m.s, m.e]], note: { range: `Untitled!I${m.row}`, values: [["Missed, Boxy moved it at " + hm(nowMin)]] }, cal: m.ev ? { op: "update", eventId: m.ev, startTime: `${today}T${m.s}:00`, endTime: `${today}T${m.e}:00` } : null, clearEvent: null });
+if (moves.length) data.note = { t: moves.length === 1 ? (moves[0].to === "bench" ? `Missed ${moves[0].title}? I put it on the bench.` : `Missed ${moves[0].title}? I moved it to ${moves[0].s}.`) : `I moved ${moves.length} things you missed.`, until: iso(now + 3600000) };
+else if (data.note && Date.parse(data.note.until || "") < now) delete data.note;
+data.plan = blocks.slice(0, 30).map(b => ({ s: hm(b.s), e: hm(Math.min(b.e, 24 * 60 - 1)), t: (b.n || b.t).slice(0, 60), k: b.k, b: b.b.slice(0, 30), d: doneToday.has(b.t) }));
+data.plan_date = today;
+const said = saidAny;
+const asks = [], seenBx = new Set();
+for (const b of blocks) {
+if (!b.row || /(^|;)routine:inbox(;|$)/i.test(b.row[12] || "")) continue;
+if (b.bx) {
+if (seenBx.has(b.bx)) continue; seenBx.add(b.bx);
+const m = blocks.filter(x => x.bx === b.bx); if (m.every(x => said.has(x.t))) continue;
+asks.push({ t: "📦 " + b.b, e: hm(Math.max(...m.map(x => x.e))) });
+} else if ((b.k === "action" || b.k === "routine") && !said.has(b.t)) asks.push({ t: (b.n || b.t).slice(0, 50), e: hm(b.e) });
+}
+data.asks = asks.slice(0, 12);
+if (Array.isArray(data.focus)) data.focus = data.focus.filter(f => !doneToday.has(f.title));
+if (Array.isArray(data.items)) data.items = data.items.filter(f => !(f && doneToday.has(f.title)));
+if (Array.isArray(data.due)) data.due = data.due.filter(t => !doneToday.has(String(t)));
+const CALL_FROM = 8 * 60, CALL_TO = 22 * 60 + 30;
+const busyAt = m => blocks.some(b => b.k === "event" && b.s <= m + 2 && m < b.e);
+function reasons(ms) {
+const l = local(ms), m = l.date === today ? l.min : 24 * 60 + l.min, out = [];
+if (m < CALL_FROM || m > CALL_TO || busyAt(m)) return { why: [], quiet: true };
+const open = asks.filter(a => toMin(a.e) + 10 <= m).length;
+if (open) out.push(open + (open === 1 ? " thing" : " things") + " to tell me about");
+if (boxSt) { const r = BOXY.mood(ms, boxSt, zone); if (r.late && !r.dead && r.d - ms <= 6 * 3600000) out.push("the inbox is about to kill me"); }
+const due = Array.isArray(data.due) ? data.due.length : 0;
+if (due && m >= 18 * 60) out.push(due + (due === 1 ? " deadline" : " deadlines") + " tomorrow");
+return { why: out, quiet: false };
+}
+const slot = ms => { const l = local(ms); const h = Math.floor(l.min / 60), at = epoch(l.date, h * 60 + 7) * 1000; return at; };
+const thisSlot = slot(now), nextSlot = thisSlot + 3600000;
+const lastCall = Date.parse(data.called || "") || 0;
+const ringNow = !args["no-call"] && Math.abs(now - thisSlot) <= 25 * 60000 && now - lastCall >= 50 * 60000 ? reasons(now).why : [];
+const nextWhy = reasons(nextSlot).why;
+data.call = nextWhy.length ? { at: iso(nextSlot), why: nextWhy.slice(0, 3) } : null;
+data.upd = new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z");
+fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
+const topic = setting("ntfy_topic");
+const jobs = [];
+if (topic && /^[\w-]{16,64}$/.test(topic) && !args["no-ntfy"]) {
+const ICON = "https://raw.githubusercontent.com/Edovin/boxy-public/main/img/";
+const post = (id, at, title, body, pic) => jobs.push(["POST", `https://ntfy.sh/${topic}/${id}?` + new URLSearchParams({ at: String(at), title, tags: "package", attach: ICON + pic + ".png", filename: "boxy.png" }), body]);
+const del = id => jobs.push(["DELETE", `https://ntfy.sh/${topic}/${id}`]);
+const nowS = Math.floor(now / 1000);
+for (const r of plan) {
+const ev = String(r[14] || "").trim(), kind = String(r[3] || "").trim().toLowerCase(), date = String(r[0] || "").slice(0, 10);
+if (!ev || !(SYNCED.has(kind) || kind === "bench") || date < today) continue;
+del("c-" + ev);   // the old "How did it go?" pings: the widget's bubble and the round-up do that now
+const title = String(r[4] || "").trim();
+if (kind === "bench" || doneToday.has(title)) del("s-" + ev);
+}
+for (const m of moved) {
+const at = epoch(today, m.s); if (at <= nowS + 30) continue;
+const b = blocks.find(x => x.ev === m.ev), M = b && b.bx ? blocks.filter(x => x.bx === b.bx) : null;
+if (M && M[0] !== b) { del("s-" + m.ev); continue; }
+post("s-" + m.ev, at, `${hm(m.s)} · ${M ? "📦 " + b.b : m.title.slice(0, 50)}`, M ? `${M.length} in one go` : "Your " + hm(m.s) + " task", "watching");
+}
+for (const m of moves) if (m.to === "bench" && m.ev) del("s-" + m.ev);
+if (moves.length) post("m-" + today + "-" + pad(Math.floor(nowMin / 60)), nowS, "Boxy rearranged your day", moves.map(m => m.title.slice(0, 40) + (m.to === "bench" ? " → bench" : " → " + m.s)).join(", "), "calm");
+const wid = "w-" + local(nextSlot).date + "-" + pad(Math.floor(local(nextSlot).min / 60));
+if (nextWhy.length && nextSlot - 600000 > now + 60000) post(wid, Math.floor((nextSlot - 600000) / 1000), "Boxy is picking up the phone 📞", `Tell me how it went or I'll ring you at ${hm(local(nextSlot).min)}: ${nextWhy.join(", ")}. Open Boxy.`, "watching");
+else del(wid);
+const roundAt = epoch(today, 21 * 60), open = asks.filter(a => toMin(a.e) + 10 <= 21 * 60).length;
+if (roundAt > nowS + 60) { if (open) post("r-" + today, roundAt, "Boxy has questions", `How did today go? ${open} ${open === 1 ? "thing" : "things"} to tell him about. Open Boxy.`, "calm"); else del("r-" + today); }
+for (const [method, url, body] of jobs) {
+try { execFileSync("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, ...(body ? ["--data-binary", body] : []), url], { timeout: 15000 }); } catch (e) {}
+}
+}
+const critUrl = setting("crit_url"), critToken = setting("crit_token");
+let rang = false;
+if (ringNow.length && /^https:\/\/[\w.-]+\/[\w-]+$/.test(critUrl) && /^[\w-]{8,200}$/.test(critToken)) {
+try {
+execFileSync("curl", ["-s", "-o", "/dev/null", "-X", "POST", critUrl, "-H", "Authorization: Bearer " + critToken, "-H", "Priority: 5", "-H", "Title: Boxy is calling 📞", "-H", "Tags: boxy",
+"--data-binary", "Ring ring. " + ringNow.join(", ").replace(/^./, c => c.toUpperCase()) + ". Open Boxy and tell me."], { timeout: 15000 });
+rang = true; data.called = iso(now);
+} catch (e) {}
+}
+fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
+console.log(JSON.stringify({ ok: true, today, mood: logRows.length > 1 ? BOXY.fromLog(logRows.slice(1), now, zone).mood.mood : "?", plan: data.plan.length, asks: data.asks.length, moved: moved.length, ntfy: jobs.length, bytes: fs.statSync(args.out || "data.json").size, call: data.call ? data.call.at : null, rang, moves: writes, burned: burnedOut.map(iso), inbox: data.inbox || null }));

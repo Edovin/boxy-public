@@ -60,10 +60,13 @@ const cal = eventsOf(parse(args.cal)), work = eventsOf(parse(args.work));
 const setting = k => { const r = settings.find(r => String(r[0] || "").trim() === k); return r ? String(r[1] || "").trim() : ""; };
 
 // ---------- Boxy's inbox clock ----------
+const iso = t => (t == null ? "" : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z"));
+let boxSt = null, burnedOut = [];
 if (logRows.length > 1) {
   const rows = logRows.slice(1);
   const { st, burned } = BOXY.fromLog(rows, now, zone);
-  const iso = t => (t == null ? "" : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z"));
+  boxSt = st; burnedOut = burned;
+  const iso2 = t => (t == null ? "" : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z"));
   const days = [...new Set(rows.filter(r => String(r[1] || "").trim().toLowerCase() === "process").map(r => String(r[0]).slice(0, 10)))].sort();
   const done = days[days.length - 1] || "2000-01-01";
   // streak: days in a row ending on the last clear; vacation days and days a cigar saved don't break it
@@ -88,7 +91,7 @@ for (const r of plan) {
   let s = toMin(r[1]), e = toMin(r[2]); if (s == null) continue; if (e == null || e <= s) e = s + (+r[7] || 30);
   const ev = String(r[14] || "").trim();
   if (ev) { seenEv.add(ev); const c = calById.get(ev); if (c && c.status !== "cancelled") { const t = evTime(c); if (t && (t.s !== s || t.e !== e) && SYNCED.has(kind)) { moved.push({ ev, title, s: t.s, kind }); s = t.s; e = t.e; } } else if (cal.length && SYNCED.has(kind) && !c) continue; }
-  blocks.push({ s, e, t: title, n: rule(r, "nick"), k: kind, b: rule(r, "box") ? rule(r, "boxname") || "Box" : "", bx: rule(r, "box"), ev, row: r });
+  blocks.push({ s, e, t: title, n: rule(r, "nick"), k: kind, b: rule(r, "box") ? rule(r, "boxname") || "Box" : "", bx: rule(r, "box"), ev, row: r, rowNo: plan.indexOf(r) + 2 });
 }
 // his own new events since the night (and work meetings), not in the plan yet
 const add = (ev, workCal) => {
@@ -107,12 +110,69 @@ for (let i = blocks.length - 1; i >= 0; i--) {
   if (twin >= 0 && (b.k !== "routine" || blocks[twin].k === "routine") && twin < i + 1e9) { if (blocks[twin].k === "routine" && b.k !== "routine" || twin < i) blocks.splice(i, 1); }
 }
 blocks.sort((a, b) => a.s - b.s || b.e - a.e);
-// the widget shows the short name ("nick" in Rules) where the nightly run gave one
-data.plan = blocks.slice(0, 30).map(b => ({ s: hm(b.s), e: hm(Math.min(b.e, 24 * 60 - 1)), t: (b.n || b.t).slice(0, 60), k: b.k, b: b.b.slice(0, 30) }));
+// what he already ticked off today ("done: <title>" check-ins), and what he said he missed
+const todayChecks = logRows.filter(r => String(r[1]) === "checkin" && String(r[0]).slice(0, 10) === today).map(r => String(r[3] || ""));
+const doneToday = new Set(todayChecks.filter(c => /^done: /.test(c)).map(c => c.slice(6)));
+const saidAny = new Set(todayChecks.map(c => c.replace(/^\w+: /, "")));
+const saidMissed = new Set(todayChecks.filter(c => /^missed: /.test(c)).map(c => c.slice(8)));
+
+// ---------- housekeeping: rearrange what was missed ----------
+// Missed: he said so in a check-in, or it ended 90+ minutes ago and he said nothing at all. Boxy moves it (a box as a whole)
+// to the next free slot today, from 15 minutes from now until 22:00, clear of events, the commute, his other blocks, and
+// of work unless it is a phone or anywhere thing. No room today: it goes to the bench, and the nightly run places it again.
+// Routines with no room stay where they are (the nightly run balances them over the week). Only Boxy's own blocks move.
+const MOVE_GRACE = 90, moves = [];
+if (!args["no-moves"]) {
+  const unitsAll = [], seenU = new Set();
+  for (const b of blocks) {
+    if (!b.row || !SYNCED.has(b.k)) continue;
+    const key = b.bx || "r" + b.rowNo; if (seenU.has(key)) continue; seenU.add(key);
+    const mem = b.bx ? blocks.filter(x => x.bx === b.bx) : [b];
+    unitsAll.push({ mem, s: Math.min(...mem.map(x => x.s)), e: Math.max(...mem.map(x => x.e)), at: rule(b.row, "at"), routine: b.k === "routine" });
+  }
+  const missed = unitsAll.filter(u => u.mem.some(x => !doneToday.has(x.t)) && u.e <= nowMin && (u.mem.some(x => saidMissed.has(x.t)) || (u.e + MOVE_GRACE <= nowMin && u.mem.every(x => !saidAny.has(x.t)))))
+    .filter(u => !u.mem.some(x => /(^|;)routine:inbox(;|$)/i.test(x.row[12] || ""))).slice(0, 3);
+  const placed = new Set();
+  const taken = () => blocks.filter(b => (placed.has(b) || !missed.some(u => u.mem.includes(b))) && b.e > nowMin && b.k !== "bench");
+  const free = (s0, e0, phoneOk) => taken().every(b => {
+    if (b.k === "wake" || (b.k === "work" && phoneOk)) return true;
+    return b.e <= s0 || e0 <= b.s;
+  });
+  for (const u of missed) {
+    const dur = u.e - u.s, phoneOk = /^(phone|anywhere)$/.test(u.at);
+    let slotAt = null;
+    for (let t = Math.ceil((nowMin + 15) / 5) * 5; t + dur <= 22 * 60; t += 5) if (free(t, t + dur, phoneOk)) { slotAt = t; break; }
+    if (slotAt == null && u.routine) continue;
+    u.mem.forEach(x => placed.add(x));
+    const shift = slotAt == null ? null : slotAt - u.s;
+    for (const x of u.mem) {
+      const c = x.ev ? calById.get(x.ev) : null, boxyEv = !!(c && /boxy:/.test(c.description || ""));
+      if (shift == null) {
+        const rules = String(x.row[12] || ""), withKind = /(^|;)kind:/.test(rules) ? rules : (rules ? rules + ";" : "") + "kind:" + x.k;
+        moves.push({ row: x.rowNo, title: x.t, to: "bench", ev: boxyEv ? x.ev : "", rules: withKind });
+        x.k = "bench";
+      } else {
+        x.s += shift; x.e += shift;
+        moves.push({ row: x.rowNo, title: x.t, to: "slot", s: hm(x.s), e: hm(x.e), ev: boxyEv ? x.ev : "" });
+        if (x.ev) moved.push({ ev: x.ev, title: x.t, s: x.s, kind: x.k });
+      }
+    }
+  }
+  for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].k === "bench") blocks.splice(i, 1);
+  blocks.sort((a, b) => a.s - b.s || b.e - a.e);
+}
+// what Claude writes for each move: the sheet rows, then Boxy's calendar events (the run applies them as they are)
+const writes = moves.map(m => m.to === "bench"
+  ? { range: `Untitled!B${m.row}:D${m.row}`, values: [["", "", "bench"]], note: { range: `Untitled!I${m.row}`, values: [["Missed today, Boxy benched it at " + hm(nowMin)]] }, rules: { range: `Untitled!M${m.row}`, values: [[m.rules]] }, cal: m.ev ? { op: "delete", eventId: m.ev } : null, clearEvent: m.ev ? `Untitled!O${m.row}` : null }
+  : { range: `Untitled!B${m.row}:C${m.row}`, values: [[m.s, m.e]], note: { range: `Untitled!I${m.row}`, values: [["Missed, Boxy moved it at " + hm(nowMin)]] }, cal: m.ev ? { op: "update", eventId: m.ev, startTime: `${today}T${m.s}:00`, endTime: `${today}T${m.e}:00` } : null, clearEvent: null });
+if (moves.length) data.note = { t: moves.length === 1 ? (moves[0].to === "bench" ? `Missed ${moves[0].title}? I put it on the bench.` : `Missed ${moves[0].title}? I moved it to ${moves[0].s}.`) : `I moved ${moves.length} things you missed.`, until: iso(now + 3600000) };
+else if (data.note && Date.parse(data.note.until || "") < now) delete data.note;
+// the widget shows the short name ("nick" in Rules) where the nightly run gave one; d marks what is done
+data.plan = blocks.slice(0, 30).map(b => ({ s: hm(b.s), e: hm(Math.min(b.e, 24 * 60 - 1)), t: (b.n || b.t).slice(0, 60), k: b.k, b: b.b.slice(0, 30), d: doneToday.has(b.t) }));
 data.plan_date = today;
 
 // ---------- check-ins Boxy still wants (answered ones are "checkin" rows in today's Log) ----------
-const said = new Set(logRows.filter(r => String(r[1]) === "checkin" && String(r[0]).slice(0, 10) === today).map(r => String(r[3] || "").replace(/^\w+: /, "")));
+const said = saidAny;
 const asks = [], seenBx = new Set();
 for (const b of blocks) {
   if (!b.row || /(^|;)routine:inbox(;|$)/i.test(b.row[12] || "")) continue;
@@ -123,9 +183,34 @@ for (const b of blocks) {
   } else if ((b.k === "action" || b.k === "routine") && !said.has(b.t)) asks.push({ t: (b.n || b.t).slice(0, 50), e: hm(b.e) });
 }
 data.asks = asks.slice(0, 12);
-// focus: drop what he already ticked off today
-const doneToday = new Set(logRows.filter(r => String(r[1]) === "checkin" && /^done: /.test(String(r[3] || "")) && String(r[0]).slice(0, 10) === today).map(r => String(r[3]).slice(6)));
+// housekeeping: drop what he already ticked off today from focus, the list and tomorrow's deadlines
 if (Array.isArray(data.focus)) data.focus = data.focus.filter(f => !doneToday.has(f.title));
+if (Array.isArray(data.items)) data.items = data.items.filter(f => !(f && doneToday.has(f.title)));
+if (Array.isArray(data.due)) data.due = data.due.filter(t => !doneToday.has(String(t)));
+
+// ---------- Boxy's calls ----------
+// Each hourly run happens at :07. Boxy rings (Crit Alarm) at a run when he has a reason, and plans the next hour's call:
+// the widget shows him picking up the phone at :57 and about to press call at :02, and ntfy warns at :57.
+// Reasons: a check-in he still wants (10 minutes after its end), the inbox about to kill him, a deadline tomorrow (from 18:00).
+// Never during a meeting or an event, never before 08:00 or after 22:30, at most once in 50 minutes.
+const CALL_FROM = 8 * 60, CALL_TO = 22 * 60 + 30;
+const busyAt = m => blocks.some(b => b.k === "event" && b.s <= m + 2 && m < b.e);
+function reasons(ms) {
+  const l = local(ms), m = l.date === today ? l.min : 24 * 60 + l.min, out = [];
+  if (m < CALL_FROM || m > CALL_TO || busyAt(m)) return { why: [], quiet: true };
+  const open = asks.filter(a => toMin(a.e) + 10 <= m).length;
+  if (open) out.push(open + (open === 1 ? " thing" : " things") + " to tell me about");
+  if (boxSt) { const r = BOXY.mood(ms, boxSt, zone); if (r.late && !r.dead && r.d - ms <= 6 * 3600000) out.push("the inbox is about to kill me"); }
+  const due = Array.isArray(data.due) ? data.due.length : 0;
+  if (due && m >= 18 * 60) out.push(due + (due === 1 ? " deadline" : " deadlines") + " tomorrow");
+  return { why: out, quiet: false };
+}
+const slot = ms => { const l = local(ms); const h = Math.floor(l.min / 60), at = epoch(l.date, h * 60 + 7) * 1000; return at; };
+const thisSlot = slot(now), nextSlot = thisSlot + 3600000;
+const lastCall = Date.parse(data.called || "") || 0;
+const ringNow = !args["no-call"] && Math.abs(now - thisSlot) <= 25 * 60000 && now - lastCall >= 50 * 60000 ? reasons(now).why : [];
+const nextWhy = reasons(nextSlot).why;
+data.call = nextWhy.length ? { at: iso(nextSlot), why: nextWhy.slice(0, 3) } : null;
 data.upd = new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z");
 fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
 
@@ -153,10 +238,28 @@ if (topic && /^[\w-]{16,64}$/.test(topic) && !args["no-ntfy"]) {
     if (M && M[0] !== b) { del("s-" + m.ev); continue; }
     post("s-" + m.ev, at, `${hm(m.s)} · ${M ? "📦 " + b.b : m.title.slice(0, 50)}`, M ? `${M.length} in one go` : "Your " + hm(m.s) + " task", "watching");
   }
+  // what Boxy rearranged this hour
+  for (const m of moves) if (m.to === "bench" && m.ev) del("s-" + m.ev);
+  if (moves.length) post("m-" + today + "-" + pad(Math.floor(nowMin / 60)), nowS, "Boxy rearranged your day", moves.map(m => m.title.slice(0, 40) + (m.to === "bench" ? " → bench" : " → " + m.s)).join(", "), "calm");
+  // the heads-up 10 minutes before Boxy's next call (cleared when he has no reason)
+  const wid = "w-" + local(nextSlot).date + "-" + pad(Math.floor(local(nextSlot).min / 60));
+  if (nextWhy.length && nextSlot - 600000 > now + 60000) post(wid, Math.floor((nextSlot - 600000) / 1000), "Boxy is picking up the phone 📞", `Tell me how it went or I'll ring you at ${hm(local(nextSlot).min)}: ${nextWhy.join(", ")}. Open Boxy.`, "watching");
+  else del(wid);
   const roundAt = epoch(today, 21 * 60), open = asks.filter(a => toMin(a.e) + 10 <= 21 * 60).length;
   if (roundAt > nowS + 60) { if (open) post("r-" + today, roundAt, "Boxy has questions", `How did today go? ${open} ${open === 1 ? "thing" : "things"} to tell him about. Open Boxy.`, "calm"); else del("r-" + today); }
   for (const [method, url, body] of jobs) {
     try { execFileSync("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, ...(body ? ["--data-binary", body] : []), url], { timeout: 15000 }); } catch (e) {}
   }
 }
-console.log(JSON.stringify({ ok: true, today, mood: logRows.length > 1 ? BOXY.fromLog(logRows.slice(1), now, zone).mood.mood : "?", plan: data.plan.length, asks: data.asks.length, moved: moved.length, ntfy: jobs.length, bytes: fs.statSync(args.out || "data.json").size }));
+// ---------- the call itself (Crit Alarm: it rings through silent mode until he acknowledges) ----------
+const critUrl = setting("crit_url"), critToken = setting("crit_token");
+let rang = false;
+if (ringNow.length && /^https:\/\/[\w.-]+\/[\w-]+$/.test(critUrl) && /^[\w-]{8,200}$/.test(critToken)) {
+  try {
+    execFileSync("curl", ["-s", "-o", "/dev/null", "-X", "POST", critUrl, "-H", "Authorization: Bearer " + critToken, "-H", "Priority: 5", "-H", "Title: Boxy is calling 📞", "-H", "Tags: boxy",
+      "--data-binary", "Ring ring. " + ringNow.join(", ").replace(/^./, c => c.toUpperCase()) + ". Open Boxy and tell me."], { timeout: 15000 });
+    rang = true; data.called = iso(now);
+  } catch (e) {}
+}
+fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
+console.log(JSON.stringify({ ok: true, today, mood: logRows.length > 1 ? BOXY.fromLog(logRows.slice(1), now, zone).mood.mood : "?", plan: data.plan.length, asks: data.asks.length, moved: moved.length, ntfy: jobs.length, bytes: fs.statSync(args.out || "data.json").size, call: data.call ? data.call.at : null, rang, moves: writes, burned: burnedOut.map(iso), inbox: data.inbox || null }));
