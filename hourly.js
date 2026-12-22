@@ -88,7 +88,7 @@ for (const r of plan) {
   let s = toMin(r[1]), e = toMin(r[2]); if (s == null) continue; if (e == null || e <= s) e = s + (+r[7] || 30);
   const ev = String(r[14] || "").trim();
   if (ev) { seenEv.add(ev); const c = calById.get(ev); if (c && c.status !== "cancelled") { const t = evTime(c); if (t && (t.s !== s || t.e !== e) && SYNCED.has(kind)) { moved.push({ ev, title, s: t.s, kind }); s = t.s; e = t.e; } } else if (cal.length && SYNCED.has(kind) && !c) continue; }
-  blocks.push({ s, e, t: title, k: kind, b: rule(r, "box") ? rule(r, "boxname") || "Box" : "", bx: rule(r, "box"), ev, row: r });
+  blocks.push({ s, e, t: title, n: rule(r, "nick"), k: kind, b: rule(r, "box") ? rule(r, "boxname") || "Box" : "", bx: rule(r, "box"), ev, row: r });
 }
 // his own new events since the night (and work meetings), not in the plan yet
 const add = (ev, workCal) => {
@@ -107,7 +107,8 @@ for (let i = blocks.length - 1; i >= 0; i--) {
   if (twin >= 0 && (b.k !== "routine" || blocks[twin].k === "routine") && twin < i + 1e9) { if (blocks[twin].k === "routine" && b.k !== "routine" || twin < i) blocks.splice(i, 1); }
 }
 blocks.sort((a, b) => a.s - b.s || b.e - a.e);
-data.plan = blocks.slice(0, 30).map(b => ({ s: hm(b.s), e: hm(Math.min(b.e, 24 * 60 - 1)), t: b.t.slice(0, 60), k: b.k, b: b.b.slice(0, 30) }));
+// the widget shows the short name ("nick" in Rules) where the nightly run gave one
+data.plan = blocks.slice(0, 30).map(b => ({ s: hm(b.s), e: hm(Math.min(b.e, 24 * 60 - 1)), t: (b.n || b.t).slice(0, 60), k: b.k, b: b.b.slice(0, 30) }));
 data.plan_date = today;
 
 // ---------- check-ins Boxy still wants (answered ones are "checkin" rows in today's Log) ----------
@@ -119,7 +120,7 @@ for (const b of blocks) {
     if (seenBx.has(b.bx)) continue; seenBx.add(b.bx);
     const m = blocks.filter(x => x.bx === b.bx); if (m.every(x => said.has(x.t))) continue;
     asks.push({ t: "📦 " + b.b, e: hm(Math.max(...m.map(x => x.e))) });
-  } else if ((b.k === "action" || b.k === "routine") && !said.has(b.t)) asks.push({ t: b.t.slice(0, 50), e: hm(b.e) });
+  } else if ((b.k === "action" || b.k === "routine") && !said.has(b.t)) asks.push({ t: (b.n || b.t).slice(0, 50), e: hm(b.e) });
 }
 data.asks = asks.slice(0, 12);
 // focus: drop what he already ticked off today
