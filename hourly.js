@@ -165,7 +165,7 @@ if (!args["no-moves"]) {
 const writes = moves.map(m => m.to === "bench"
   ? { range: `Untitled!B${m.row}:D${m.row}`, values: [["", "", "bench"]], note: { range: `Untitled!I${m.row}`, values: [["Missed today, Boxy benched it at " + hm(nowMin)]] }, rules: { range: `Untitled!M${m.row}`, values: [[m.rules]] }, cal: m.ev ? { op: "delete", eventId: m.ev } : null, clearEvent: m.ev ? `Untitled!O${m.row}` : null }
   : { range: `Untitled!B${m.row}:C${m.row}`, values: [[m.s, m.e]], note: { range: `Untitled!I${m.row}`, values: [["Missed, Boxy moved it at " + hm(nowMin)]] }, cal: m.ev ? { op: "update", eventId: m.ev, startTime: `${today}T${m.s}:00`, endTime: `${today}T${m.e}:00` } : null, clearEvent: null });
-if (moves.length) data.note = { t: moves.length === 1 ? (moves[0].to === "bench" ? `Missed ${moves[0].title}? I put it on the bench.` : `Missed ${moves[0].title}? I moved it to ${moves[0].s}.`) : `I moved ${moves.length} things you missed.`, until: iso(now + 3600000) };
+if (moves.length) data.note = { t: moves.length === 1 ? (moves[0].to === "bench" ? `Benched ${moves[0].title}.` : `Moved ${moves[0].title} to ${moves[0].s}.`) : `Moved ${moves.length} missed things.`, until: iso(now + 3600000) };
 else if (data.note && Date.parse(data.note.until || "") < now) delete data.note;
 // the widget shows the short name ("nick" in Rules) where the nightly run gave one; d marks what is done
 data.plan = blocks.slice(0, 30).map(b => ({ s: hm(b.s), e: hm(Math.min(b.e, 24 * 60 - 1)), t: (b.n || b.t).slice(0, 60), k: b.k, b: b.b.slice(0, 30), d: doneToday.has(b.t) }));
@@ -189,15 +189,21 @@ if (Array.isArray(data.items)) data.items = data.items.filter(f => !(f && doneTo
 if (Array.isArray(data.due)) data.due = data.due.filter(t => !doneToday.has(String(t)));
 
 // ---------- Boxy's calls ----------
-// Each hourly run happens at :07. Boxy rings (Crit Alarm) at a run when he has a reason, and plans the next hour's call:
-// the widget shows him picking up the phone at :57 and about to press call at :02, and ntfy warns at :57.
+// The hourly run happens at :57. It plans a call for :07 when Boxy has a reason, sends a heads-up through Crit Alarm
+// (priority 4: one sound, no alarm) and the widget shows him picking up the phone. The run then waits until :07 and runs
+// this script again with --phase ring and a fresh Log: if a reason is still there (he hasn't answered), Crit Alarm rings
+// (priority 5: an alarm through silent mode until he acknowledges).
 // Reasons: a check-in he still wants (10 minutes after its end), the inbox about to kill him, a deadline tomorrow (from 18:00).
-// Never during a meeting or an event, never before 08:00 or after 22:30, at most once in 50 minutes.
-const CALL_FROM = 8 * 60, CALL_TO = 22 * 60 + 30;
-const busyAt = m => blocks.some(b => b.k === "event" && b.s <= m + 2 && m < b.e);
+// Never before 09:00 or after 22:30, never during an event or meeting, or a block that takes his full attention or body
+// (uses mind or body, or alone), never while Settings quiet_until is ahead, at most once in 50 minutes.
+const CALL_FROM = 9 * 60, CALL_TO = 22 * 60 + 30;
+const DND = b => b.k === "event" || (b.row && /(^|;)(alone)(;|$)/.test(String(b.row[12] || ""))) || (b.row && /(^|,)(mind|body)(,|$)/.test(rule(b.row, "uses")));
+const busyAt = m => blocks.some(b => DND(b) && b.s <= m + 2 && m < b.e);
+const quietRaw = setting("quiet_until"), qm = /^(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})$/.exec(quietRaw);
+const quietUntil = qm ? epoch(qm[1], +qm[2] * 60 + +qm[3]) * 1000 : (Date.parse(quietRaw) || 0);
 function reasons(ms) {
   const l = local(ms), m = l.date === today ? l.min : 24 * 60 + l.min, out = [];
-  if (m < CALL_FROM || m > CALL_TO || busyAt(m)) return { why: [], quiet: true };
+  if (m < CALL_FROM || m > CALL_TO || busyAt(m) || ms < quietUntil) return { why: [], quiet: true };
   const open = asks.filter(a => toMin(a.e) + 10 <= m).length;
   if (open) out.push(open + (open === 1 ? " thing" : " things") + " to tell me about");
   if (boxSt) { const r = BOXY.mood(ms, boxSt, zone); if (r.late && !r.dead && r.d - ms <= 6 * 3600000) out.push("the inbox is about to kill me"); }
@@ -205,12 +211,14 @@ function reasons(ms) {
   if (due && m >= 18 * 60) out.push(due + (due === 1 ? " deadline" : " deadlines") + " tomorrow");
   return { why: out, quiet: false };
 }
-const slot = ms => { const l = local(ms); const h = Math.floor(l.min / 60), at = epoch(l.date, h * 60 + 7) * 1000; return at; };
-const thisSlot = slot(now), nextSlot = thisSlot + 3600000;
+// the call time: the next :07 at least 5 minutes away
+const nextCall = (ms => { const l = local(ms); let t = epoch(l.date, Math.floor(l.min / 60) * 60 + 7) * 1000; while (t - ms < 5 * 60000) t += 3600000; return t; })(now);
+const phase = args.phase === "ring" ? "ring" : "warn";
 const lastCall = Date.parse(data.called || "") || 0;
-const ringNow = !args["no-call"] && Math.abs(now - thisSlot) <= 25 * 60000 && now - lastCall >= 50 * 60000 ? reasons(now).why : [];
-const nextWhy = reasons(nextSlot).why;
-data.call = nextWhy.length ? { at: iso(nextSlot), why: nextWhy.slice(0, 3) } : null;
+const ringAt = phase === "ring" ? (Date.parse(args["ring-at"] || "") || now) : nextCall;
+const why = args["no-call"] || ringAt - lastCall < 50 * 60000 ? [] : reasons(phase === "ring" ? Math.max(now, ringAt) : ringAt).why;
+data.call = why.length ? { at: iso(ringAt), why: why.slice(0, 3) } : null;
+const waitS = phase === "warn" && why.length ? Math.max(0, Math.min(590, Math.round((args.now ? ringAt - now : ringAt - Date.now()) / 1000))) : 0;
 data.upd = new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z");
 fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
 
@@ -242,24 +250,24 @@ if (topic && /^[\w-]{16,64}$/.test(topic) && !args["no-ntfy"]) {
   for (const m of moves) if (m.to === "bench" && m.ev) del("s-" + m.ev);
   if (moves.length) post("m-" + today + "-" + pad(Math.floor(nowMin / 60)), nowS, "Boxy rearranged your day", moves.map(m => m.title.slice(0, 40) + (m.to === "bench" ? " → bench" : " → " + m.s)).join(", "), "calm");
   // the heads-up 10 minutes before Boxy's next call (cleared when he has no reason)
-  const wid = "w-" + local(nextSlot).date + "-" + pad(Math.floor(local(nextSlot).min / 60));
-  if (nextWhy.length && nextSlot - 600000 > now + 60000) post(wid, Math.floor((nextSlot - 600000) / 1000), "Boxy is picking up the phone 📞", `Tell me how it went or I'll ring you at ${hm(local(nextSlot).min)}: ${nextWhy.join(", ")}. Open Boxy.`, "watching");
-  else del(wid);
+  // the heads-up now comes from Crit Alarm; clear any old ntfy one
+  del("w-" + local(ringAt).date + "-" + pad(Math.floor(local(ringAt).min / 60)));
   const roundAt = epoch(today, 21 * 60), open = asks.filter(a => toMin(a.e) + 10 <= 21 * 60).length;
   if (roundAt > nowS + 60) { if (open) post("r-" + today, roundAt, "Boxy has questions", `How did today go? ${open} ${open === 1 ? "thing" : "things"} to tell him about. Open Boxy.`, "calm"); else del("r-" + today); }
   for (const [method, url, body] of jobs) {
     try { execFileSync("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, ...(body ? ["--data-binary", body] : []), url], { timeout: 15000 }); } catch (e) {}
   }
 }
-// ---------- the call itself (Crit Alarm: it rings through silent mode until he acknowledges) ----------
+// ---------- the heads-up and the call itself (Crit Alarm) ----------
 const critUrl = setting("crit_url"), critToken = setting("crit_token");
-let rang = false;
-if (ringNow.length && /^https:\/\/[\w.-]+\/[\w-]+$/.test(critUrl) && /^[\w-]{8,200}$/.test(critToken)) {
-  try {
-    execFileSync("curl", ["-s", "-o", "/dev/null", "-X", "POST", critUrl, "-H", "Authorization: Bearer " + critToken, "-H", "Priority: 5", "-H", "Title: Boxy is calling 📞", "-H", "Tags: boxy",
-      "--data-binary", "Ring ring. " + ringNow.join(", ").replace(/^./, c => c.toUpperCase()) + ". Open Boxy and tell me."], { timeout: 15000 });
-    rang = true; data.called = iso(now);
-  } catch (e) {}
-}
+let sent = "";
+const crit = (prio, title, body) => {
+  if (!/^https:\/\/[\w.-]+\/[\w-]+$/.test(critUrl) || !/^[\w-]{8,200}$/.test(critToken) || args["no-crit"]) return false;
+  try { execFileSync("curl", ["-s", "-o", "/dev/null", "-X", "POST", critUrl, "-H", "Authorization: Bearer " + critToken, "-H", "Priority: " + prio, "-H", "Title: " + title, "-H", "Tags: boxy", "--data-binary", body], { timeout: 15000 }); return true; } catch (e) { return false; }
+};
+const said1 = why.join(", ").replace(/^./, c => c.toUpperCase());
+if (why.length && phase === "warn" && ringAt - now > 60000 && crit(4, "Boxy is picking up the phone 📞", `I'll ring you at ${hm(local(ringAt).min)}. ${said1}. Tell me in Boxy first and I won't call.`)) sent = "headsup";
+if (why.length && phase === "ring" && crit(5, "Boxy is calling 📞", `Ring ring. ${said1}. Open Boxy and tell me.`)) { sent = "rang"; data.called = iso(now); }
+if (phase === "ring" && !why.length) data.call = null;
 fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
-console.log(JSON.stringify({ ok: true, today, mood: logRows.length > 1 ? BOXY.fromLog(logRows.slice(1), now, zone).mood.mood : "?", plan: data.plan.length, asks: data.asks.length, moved: moved.length, ntfy: jobs.length, bytes: fs.statSync(args.out || "data.json").size, call: data.call ? data.call.at : null, rang, moves: writes, burned: burnedOut.map(iso), inbox: data.inbox || null }));
+console.log(JSON.stringify({ ok: true, today, mood: logRows.length > 1 ? BOXY.fromLog(logRows.slice(1), now, zone).mood.mood : "?", plan: data.plan.length, asks: data.asks.length, moved: moved.length, ntfy: jobs.length, bytes: fs.statSync(args.out || "data.json").size, phase, call: data.call ? data.call.at : null, sent, wait_s: waitS, moves: writes, burned: burnedOut.map(iso), inbox: data.inbox || null }));
