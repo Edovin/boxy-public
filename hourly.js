@@ -194,22 +194,25 @@ if (Array.isArray(data.due)) data.due = data.due.filter(t => !doneToday.has(Stri
 // this script again with --phase ring and a fresh Log and Settings: if a reason is still there, he gets a notification
 // (priority 4 again, never the priority 5 alarm: he doesn't want the noise). Up to 3 of them, at :07, :09 and :12 (--buzz).
 // Any new Log row since the heads-up (a check-in, a cleared inbox) or quiet mode ends them. A deadline alone buzzes once.
-// Reasons: a check-in he still wants (10 minutes after its end), the inbox about to kill him, a deadline tomorrow (from 18:00).
+// Reasons: a check-in he still wants (10 minutes after its end), an overdue inbox, a deadline tomorrow.
 // Never before 09:00 or after 22:30, never during an event or meeting, or a block that takes his full attention or body
 // (uses mind or body, or alone), never while Settings quiet_until is ahead, at most once in 50 minutes.
 const CALL_FROM = 9 * 60, CALL_TO = 22 * 60 + 30;
 const DND = b => b.k === "event" || (b.row && /(^|;)(alone)(;|$)/.test(String(b.row[12] || ""))) || (b.row && /(^|,)(mind|body)(,|$)/.test(rule(b.row, "uses")));
+// Once a day: Settings call_hours (default "17", so 17:07; several as "13,17"). Busy then? The first free :07 after it.
+const callHours = (setting("call_hours") || "17").split(",").map(Number).filter(h => h >= 0 && h < 24);
 const busyAt = m => blocks.some(b => DND(b) && b.s <= m + 2 && m < b.e);
 const quietRaw = setting("quiet_until"), qm = /^(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})$/.exec(quietRaw);
 const quietUntil = qm ? epoch(qm[1], +qm[2] * 60 + +qm[3]) * 1000 : (Date.parse(quietRaw) || 0);
+const isSlot = h => { const from = Math.max(-1, ...callHours.filter(x => x <= h)); if (from < 0) return false; for (let x = from; x < h; x++) if (!busyAt(x * 60 + 7)) return false; return true; };
 function reasons(ms) {
   const l = local(ms), m = l.date === today ? l.min : 24 * 60 + l.min, out = [];
-  if (m < CALL_FROM || m > CALL_TO || busyAt(m) || ms < quietUntil) return { why: [], quiet: true };
+  if (m < CALL_FROM || m > CALL_TO || !isSlot(Math.floor(m / 60)) || busyAt(m) || ms < quietUntil) return { why: [], quiet: true };
   const open = asks.filter(a => toMin(a.e) + 10 <= m).length;
   if (open) out.push(open + (open === 1 ? " thing" : " things") + " to tell me about");
-  if (boxSt) { const r = BOXY.mood(ms, boxSt, zone); if (r.late && !r.dead && r.d - ms <= 6 * 3600000) out.push("the inbox is about to kill me"); }
+  if (boxSt) { const r = BOXY.mood(ms, boxSt, zone); if (r.late && !r.dead) out.push("an overdue inbox"); }
   const due = Array.isArray(data.due) ? data.due.length : 0;
-  if (due && m >= 18 * 60) out.push(due + (due === 1 ? " deadline" : " deadlines") + " tomorrow");
+  if (due) out.push(due + (due === 1 ? " deadline" : " deadlines") + " tomorrow");
   return { why: out, quiet: false };
 }
 // the call time: the next :07 at least 5 minutes away

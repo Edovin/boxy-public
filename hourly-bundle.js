@@ -216,17 +216,19 @@ if (Array.isArray(data.items)) data.items = data.items.filter(f => !(f && doneTo
 if (Array.isArray(data.due)) data.due = data.due.filter(t => !doneToday.has(String(t)));
 const CALL_FROM = 9 * 60, CALL_TO = 22 * 60 + 30;
 const DND = b => b.k === "event" || (b.row && /(^|;)(alone)(;|$)/.test(String(b.row[12] || ""))) || (b.row && /(^|,)(mind|body)(,|$)/.test(rule(b.row, "uses")));
+const callHours = (setting("call_hours") || "17").split(",").map(Number).filter(h => h >= 0 && h < 24);
 const busyAt = m => blocks.some(b => DND(b) && b.s <= m + 2 && m < b.e);
 const quietRaw = setting("quiet_until"), qm = /^(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})$/.exec(quietRaw);
 const quietUntil = qm ? epoch(qm[1], +qm[2] * 60 + +qm[3]) * 1000 : (Date.parse(quietRaw) || 0);
+const isSlot = h => { const from = Math.max(-1, ...callHours.filter(x => x <= h)); if (from < 0) return false; for (let x = from; x < h; x++) if (!busyAt(x * 60 + 7)) return false; return true; };
 function reasons(ms) {
 const l = local(ms), m = l.date === today ? l.min : 24 * 60 + l.min, out = [];
-if (m < CALL_FROM || m > CALL_TO || busyAt(m) || ms < quietUntil) return { why: [], quiet: true };
+if (m < CALL_FROM || m > CALL_TO || !isSlot(Math.floor(m / 60)) || busyAt(m) || ms < quietUntil) return { why: [], quiet: true };
 const open = asks.filter(a => toMin(a.e) + 10 <= m).length;
 if (open) out.push(open + (open === 1 ? " thing" : " things") + " to tell me about");
-if (boxSt) { const r = BOXY.mood(ms, boxSt, zone); if (r.late && !r.dead && r.d - ms <= 6 * 3600000) out.push("the inbox is about to kill me"); }
+if (boxSt) { const r = BOXY.mood(ms, boxSt, zone); if (r.late && !r.dead) out.push("an overdue inbox"); }
 const due = Array.isArray(data.due) ? data.due.length : 0;
-if (due && m >= 18 * 60) out.push(due + (due === 1 ? " deadline" : " deadlines") + " tomorrow");
+if (due) out.push(due + (due === 1 ? " deadline" : " deadlines") + " tomorrow");
 return { why: out, quiet: false };
 }
 const nextCall = (ms => { const l = local(ms); let t = epoch(l.date, Math.floor(l.min / 60) * 60 + 7) * 1000; while (t - ms < 5 * 60000) t += 3600000; return t; })(now);
