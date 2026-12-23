@@ -233,8 +233,11 @@ const nextCall = (ms => { const l = local(ms); let t = epoch(l.date, Math.floor(
 const phase = args.phase === "ring" ? "ring" : "warn";
 const lastCall = Date.parse(data.called || "") || 0;
 const ringAt = phase === "ring" ? (Date.parse(args["ring-at"] || "") || now) : nextCall;
-const why = args["no-call"] || ringAt - lastCall < 50 * 60000 ? [] : reasons(phase === "ring" ? Math.max(now, ringAt) : ringAt).why;
+const buzz = phase === "ring" ? Math.min(3, Math.max(1, +args.buzz || 1)) : 0;
+const answered = phase === "ring" && logRows.length > 1 && data.call_log > 0 && logRows.length > data.call_log;
+const why = args["no-call"] || answered || (buzz < 2 && ringAt - lastCall < 50 * 60000) ? [] : reasons(phase === "ring" ? Math.max(now, ringAt) : ringAt).why;
 data.call = why.length ? { at: iso(ringAt), why: why.slice(0, 3) } : null;
+if (phase === "warn") data.call_log = logRows.length;
 const waitS = phase === "warn" && why.length ? Math.max(0, Math.min(590, Math.round((args.now ? ringAt - now : ringAt - Date.now()) / 1000))) : 0;
 data.upd = new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z");
 fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
@@ -274,8 +277,10 @@ if (!/^https:\/\/[\w.-]+\/[\w-]+$/.test(critUrl) || !/^[\w-]{8,200}$/.test(critT
 try { execFileSync("curl", ["-s", "-o", "/dev/null", "-X", "POST", critUrl, "-H", "Authorization: Bearer " + critToken, "-H", "Priority: " + prio, "-H", "Title: " + title, "-H", "Tags: boxy", "--data-binary", body], { timeout: 15000 }); return true; } catch (e) { return false; }
 };
 const said1 = why.join(", ").replace(/^./, c => c.toUpperCase());
-if (why.length && phase === "warn" && ringAt - now > 60000 && crit(4, "Boxy is picking up the phone 📞", `I'll ring you at ${hm(local(ringAt).min)}. ${said1}. Tell me in Boxy first and I won't call.`)) sent = "headsup";
-if (why.length && phase === "ring" && crit(5, "Boxy is calling 📞", `Ring ring. ${said1}. Open Boxy and tell me.`)) { sent = "rang"; data.called = iso(now); }
+if (why.length && phase === "warn" && ringAt - now > 60000 && crit(4, "Boxy is picking up the phone 📞", `I'll buzz you at ${hm(local(ringAt).min)}. ${said1}. Tell me in Boxy first and I won't.`)) sent = "headsup";
+if (why.length && phase === "ring" && crit(4, ["Boxy is calling 📞", "Boxy is still calling 📞", "Boxy hangs up 📞"][buzz - 1], [`${said1}. Open Boxy and tell me.`, `Still here. ${said1}.`, `Fine, I'll try later. ${said1}.`][buzz - 1])) { sent = "buzz" + buzz; if (buzz === 1) data.called = iso(now); }
+const more = phase === "ring" && buzz < 3 && why.some(w => !/deadlines? tomorrow$/.test(w));
+const next = more ? { buzz: buzz + 1, wait_s: Math.max(0, Math.min(590, Math.round((ringAt + [0, 2, 5][buzz] * 60000 - (args.now ? now : Date.now())) / 1000))) } : null;
 if (phase === "ring" && !why.length) data.call = null;
 fs.writeFileSync(args.out || "data.json", JSON.stringify(data));
-console.log(JSON.stringify({ ok: true, today, mood: logRows.length > 1 ? BOXY.fromLog(logRows.slice(1), now, zone).mood.mood : "?", plan: data.plan.length, asks: data.asks.length, moved: moved.length, ntfy: jobs.length, bytes: fs.statSync(args.out || "data.json").size, phase, call: data.call ? data.call.at : null, sent, wait_s: waitS, moves: writes, burned: burnedOut.map(iso), inbox: data.inbox || null }));
+console.log(JSON.stringify({ ok: true, today, mood: logRows.length > 1 ? BOXY.fromLog(logRows.slice(1), now, zone).mood.mood : "?", plan: data.plan.length, asks: data.asks.length, moved: moved.length, ntfy: jobs.length, bytes: fs.statSync(args.out || "data.json").size, phase, call: data.call ? data.call.at : null, sent, wait_s: waitS, next, moves: writes, burned: burnedOut.map(iso), inbox: data.inbox || null }));
